@@ -1,0 +1,185 @@
+TEAMCHAIN CORE - ATOMIC SYSTEM DOCUMENTATION
+==========================================
+Date: 2026-04-25
+Project: REDCHAIN - TeamChain PoS Core
+
+This document provides an atomic breakdown of the 'core' directory, detailing the protocol law, 
+economic models, and cryptographic foundations of the TeamChain blockchain.
+
+-------------------------------------------------------------------------------
+1. ROOT FILES
+-------------------------------------------------------------------------------
+
+### constants.py
+System-wide constants and protocol definitions. 
+*CRITICAL:* Changing any value here constitutes a HARD FORK.
+- Monetary: 
+  - COIN_DECIMALS: 8
+  - UNIT: 10^8 (100,000,000 grains = 1 TMC)
+  - TOTAL_SUPPLY: 1,000,000,000 TMC (10^17 grains)
+  - MIN_FEE: 10,000 grains
+- Release/Vesting:
+  - TREASURY_ADDRESS: 0x00...00 (20-byte placeholder)
+  - TOTAL_LOCKED: 60% (600M TMC)
+  - CIRCULATING_AT_GENESIS: 40% (400M TMC)
+  - SLOT_DURATION: 3 seconds
+  - RELEASE_DURATION: 10 years (~105M blocks)
+  - GRAINS_PER_BLOCK: ~5,708 grains
+  - UNBONDING_PERIOD: 21 days (604,800 blocks)
+- Protocol:
+  - PROTOCOL_VERSION: 2
+  - CHAIN_ID: 1
+  - MAX_TX_PER_BLOCK: 1,000
+  - MAX_BLOCK_SIZE: 1MB
+  - FINALITY_DEPTH: 100
+- Validator:
+  - MIN_VALIDATOR_STAKE: 1,000 TMC
+  - MAX_VALIDATORS: 100
+  - FINALITY: 2/3 quorum
+
+### economics.py
+Monetary policy and economic rules. Integer-only arithmetic.
+- unlocked_amount(height): Linear release of treasury funds over 10 years.
+- newly_unlocked(height): Delta of unlocked amount at a specific height.
+- validator_reward(height, fees): Proposer reward = fees + treasury release. No subsidy.
+- is_fee_valid(fee): Enforces fee >= MIN_FEE and integer type (rejects bool).
+- is_supply_valid(total_distributed): Invariant Σ(balances) <= TOTAL_SUPPLY.
+- is_stake_valid(amount): Enforces amount >= MIN_VALIDATOR_STAKE.
+
+### genesis.py
+Absolute consensus anchor. Defines birth state.
+- GENESIS_HEIGHT: 0
+- Partition: 93% locked in treasury (including long-term pools), 7% circulating at launch.
+- Genesis Balances: Map of addresses to initial grains. Includes community, ecosystem, founder, and reserve wallets.
+- Genesis Stakes: Initial 5 validators pre-stake 1,000 TMC each.
+- Genesis Validators: List of 5 validators with addresses, public keys, and stakes.
+- COMPUTED_STATE_ROOT: Deterministic root of initial state.
+- GENESIS_BLOCK: Version 2, Chain ID 1, height 0, zeroed roots (except state).
+
+### versioning.py
+Protocol versioning and compatibility.
+- ProtocolVersion: (major, minor, patch).
+- Compatibility Rule: peer_version.major == CURRENT_PROTOCOL_VERSION.major.
+- Different major versions cause a HARD FORK.
+
+-------------------------------------------------------------------------------
+2. CONSENSUS SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### consensus/engine.py
+- ConsensusEngine.apply_block(): Orchestrator for block validation and state application.
+- 1. Calls validate_block (no mutation).
+- 2. Calls apply_block (deterministic transition).
+
+### consensus/fork_choice.py
+- choose_preferred_chain(): Rule: Prefer chain with greatest height. PURE and deterministic.
+
+### consensus/rules.py
+Structural and logic rules without state mutation.
+- is_block_height_allowed(): block.height == expected.
+- is_block_tx_count_allowed(): count <= 1,000.
+- is_transaction_amount_allowed(): amount > 0.
+- is_block_structure_allowed(): Type checks for height, timestamp, transactions.
+
+-------------------------------------------------------------------------------
+3. CRYPTO SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### crypto/address.py
+- ADDRESS_LENGTH: 20 bytes.
+- public_key_to_address(): First 20 bytes of SHA256 hash of raw public key.
+- address_to_string(): Non-consensus "TC" + hex encoding.
+
+### crypto/block_hash.py
+- block_hash(): SHA256 of the canonically encoded block header.
+
+### crypto/hash.py
+- hash_bytes(): SHA256 returning 32-byte raw bytes. The ONLY hash function for consensus.
+
+### crypto/merkle.py
+- compute_merkle_root(): Standard binary Merkle tree. Duplicates last leaf if odd. Empty = 32 zero bytes.
+- compute_tx_root(): Merkle root of transaction hashes (SHA256 of unsigned encoding).
+
+### crypto/public_key.py
+- jwk_to_uncompressed_point(): Converts EC JWK (P-256) to 0x04 || X || Y SEC1 point.
+
+### crypto/signature.py
+- Scheme: SECP256k1 (Bitcoin curve).
+- verify_signature(): Deterministic verification of 64-byte (r||s) signatures. Enforces low-S.
+- signing_payload(): SHA256 of data.
+
+### crypto/tx_hash.py
+- transaction_hash(): SHA256 of full canonical transaction encoding.
+
+-------------------------------------------------------------------------------
+4. DATA SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### data/block.py
+- BlockHeader: version, chain_id, height, parent_hash, timestamp, tx_root, state_root, receipts_root, proposer, validator_signature.
+- Block: Header + List[Transaction].
+
+### data/block_decoding.py
+- decode_block(): Inverse of encode_block. Decodes header then transaction list. Big-endian uints.
+
+### data/block_encoding.py
+- encode_block(): Canonical bytes: [Header][TxCount(4)][Transactions...].
+
+### data/encoding.py
+- encode_unsigned_transaction(): [v][cid][nonce][sender][recipient][val][fee][payload_len][payload][pubkey].
+- encode_full_transaction(): Unsigned + [signature(64)].
+- encode_block_header_unsigned(): All header fields except signature.
+- encode_block_header(): Unsigned + [validator_signature(64)].
+
+### data/receipt.py
+- Receipt: [tx_hash][success][fee_charged][error_code]. Ordered matching transactions in block.
+
+### data/transaction.py
+- Transaction: Immutable dataclass. 20-byte addresses, 33-byte pubkey, 64-byte signature.
+
+-------------------------------------------------------------------------------
+5. ERRORS SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### errors/base.py
+- ProtocolError: Base class with stable `code` and `message`.
+
+### errors/consensus.py, state.py, validation.py
+- Explicit taxonomies: InvalidBlockHeight, NegativeBalance, InvalidSignature, NonceError, etc.
+
+-------------------------------------------------------------------------------
+6. STATE SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### state/state.py
+Immutable snapshot. Option A Accounting: balances[addr] is total (liquid + staked).
+- get_available(): balance - stake.
+- transfer(): Checks available balance. Deducts from sender, credits to receiver.
+- stake()/unstake(): Moves coins between liquid and locked (within same balance).
+- debit(): Fees/Burn. Only from available.
+- credit(): New coins (treasury/fees).
+
+### state/merkle.py
+- Leaf: SHA256(address(20) || balance(8) || nonce(8) || stake(8)).
+- compute_state_root(): Sorts addresses lexicographically, builds Merkle tree.
+- Binding: Optionally binds `validator_root` to the state root.
+
+### state/rollback.py
+- rollback_state(): Returns a previous State from a history sequence.
+
+### state/transition.py
+- apply_transaction(): Checks sender, nonce, amount (>0), fee (>=MIN_FEE), available balance.
+- apply_block(): Sequentially applies transactions, then adds treasury release (newly_unlocked) to proposer balance.
+
+-------------------------------------------------------------------------------
+7. VALIDATION SUBDIRECTORY
+-------------------------------------------------------------------------------
+
+### validation/block.py
+- validate_block(): Checks version, chain_id, height sequence, parent hash, Median Time Past (MTP), future drift, proposer status in active set, and proposer signature.
+
+### validation/state.py
+- validate_state(): Integrity check. Sum of all balances == TOTAL_SUPPLY. No negative balances/nonces/stakes. Stake <= Balance.
+
+### validation/transaction.py
+- validate_transaction(): Checks version, chain_id, signature, pubkey-to-address binding, nonce match, and available balance.

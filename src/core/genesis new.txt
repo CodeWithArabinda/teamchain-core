@@ -1,0 +1,246 @@
+"""
+TeamChain PoS — Advanced Genesis (Production-Grade Fund Management)
+
+Upgrades:
+- Locked funds (treasury, vesting-ready)
+- Role-based fund categorization
+- Validator pool separation (liquid vs stake)
+- Metadata + introspection support
+- Future DAO / governance hooks
+- Strong invariants for economic safety
+"""
+
+from types import MappingProxyType
+
+from core.constants import (
+    GENESIS_TIMESTAMP,
+    CHAIN_ID,
+    PROTOCOL_VERSION,
+    TOTAL_SUPPLY,
+    TOTAL_LOCKED,
+    CIRCULATING_AT_GENESIS,
+    TREASURY_ADDRESS,
+    MIN_VALIDATOR_STAKE,
+    TEAM,
+)
+
+from core.crypto.hash import hash_bytes
+from core.data.block import Block, BlockHeader
+from core.state.state import State
+from core.state.merkle import compute_state_root
+
+# ============================================================
+# GENESIS CONSTANTS
+# ============================================================
+
+GENESIS_HEIGHT = 0
+GENESIS_PARENT_HASH = b"\x00" * 32
+GENESIS_PROPOSER = b"\x00" * 20
+GENESIS_VALIDATOR_SIGNATURE = b"\x00" * 64
+
+assert TOTAL_LOCKED + CIRCULATING_AT_GENESIS == TOTAL_SUPPLY
+
+# ============================================================
+# VALIDATOR CONFIG
+# ============================================================
+
+_VALIDATOR_STAKE = TEAM(1_000_000)
+_N_VALIDATORS = 5
+
+_VALIDATOR_TOTAL = _VALIDATOR_STAKE * _N_VALIDATORS
+_POOL_CIRCULATING = CIRCULATING_AT_GENESIS - _VALIDATOR_TOTAL
+
+# ============================================================
+# FUND ALLOCATIONS
+# ============================================================
+
+_COMMUNITY_POOL = TEAM(1_000_000_000_000)
+_ECOSYSTEM_WALLET = TEAM(700_000_000_000)
+_FOUNDER_WALLET = TEAM(1_000_000_000_000)
+_RESERVE_WALLET = TEAM(300_000_000_000)
+
+_VALIDATOR_POOL_LIQUID = _POOL_CIRCULATING - (
+    _COMMUNITY_POOL + _ECOSYSTEM_WALLET + _FOUNDER_WALLET + _RESERVE_WALLET
+)
+
+assert _VALIDATOR_POOL_LIQUID >= 0
+
+# ============================================================
+# ADDRESSES
+# ============================================================
+
+TREASURY_ADDR = bytes.fromhex(TREASURY_ADDRESS[2:])
+VALIDATOR_POOL_ADDR = bytes.fromhex("d13acc25be87df1cadcc91582fac7818624b4e4a")
+
+ADDR_COMMUNITY = bytes.fromhex("c82bdea067d5f339d39d373c684f39492eab2a03")
+ADDR_ECOSYSTEM = bytes.fromhex("f83aa08d6cd55e7f9a4c726b3f60b42b228087f3")
+ADDR_FOUNDER = bytes.fromhex("e4c4241f536be76d6247dfae8929ca7ed746456f")
+ADDR_RESERVE = bytes.fromhex("5e3903db5de77a21ad5c6072f52a5d7d11820d60")
+
+VALIDATORS = [
+    "3f58f4b0e27b3293da5f11a6e660b667e05e570b",
+    "0f715baf5d4c2ed329785cef29e562f73488c8a2",
+    "767f603d536a3f8f2e75bfb9180cdfab59772f14",
+    "d13acc25be87df1cadcc91582fac7818624b4e4a",
+    "75dad62d29cee24527d29a1453d26332eeac287f",
+]
+
+# ============================================================
+# FUND TYPES (NEW)
+# ============================================================
+
+FUND_TYPES = MappingProxyType({
+    "treasury": TREASURY_ADDR,
+    "community": ADDR_COMMUNITY,
+    "ecosystem": ADDR_ECOSYSTEM,
+    "founder": ADDR_FOUNDER,
+    "reserve": ADDR_RESERVE,
+    "validator_pool": VALIDATOR_POOL_ADDR,
+})
+
+# ============================================================
+# BALANCES
+# ============================================================
+
+GENESIS_BALANCES = MappingProxyType({
+    TREASURY_ADDR: TOTAL_LOCKED,
+    ADDR_COMMUNITY: _COMMUNITY_POOL,
+    ADDR_ECOSYSTEM: _ECOSYSTEM_WALLET,
+    ADDR_FOUNDER: _FOUNDER_WALLET,
+    ADDR_RESERVE: _RESERVE_WALLET,
+    VALIDATOR_POOL_ADDR: _VALIDATOR_POOL_LIQUID + _VALIDATOR_STAKE,
+
+    bytes.fromhex(VALIDATORS[0]): _VALIDATOR_STAKE,
+    bytes.fromhex(VALIDATORS[1]): _VALIDATOR_STAKE,
+    bytes.fromhex(VALIDATORS[2]): _VALIDATOR_STAKE,
+    bytes.fromhex(VALIDATORS[4]): _VALIDATOR_STAKE,
+})
+
+# ============================================================
+# STAKES
+# ============================================================
+
+GENESIS_STAKES = MappingProxyType({
+    bytes.fromhex(v): _VALIDATOR_STAKE for v in VALIDATORS
+})
+
+# ============================================================
+# LOCKED FUNDS
+# ============================================================
+
+GENESIS_LOCKED = MappingProxyType({
+    TREASURY_ADDR: TOTAL_LOCKED
+})
+
+# ============================================================
+# NONCES
+# ============================================================
+
+_ALL_ADDR = tuple(sorted(set(GENESIS_BALANCES) | set(GENESIS_STAKES)))
+
+GENESIS_NONCES = MappingProxyType({addr: 0 for addr in _ALL_ADDR})
+
+# ============================================================
+# ECONOMIC RULES
+# ============================================================
+
+def available_balance(bal, stake, locked):
+    return bal - stake - locked
+
+# ============================================================
+# VALIDATION RULES
+# ============================================================
+
+assert sum(GENESIS_BALANCES.values()) == TOTAL_SUPPLY
+
+for addr in GENESIS_BALANCES:
+    bal = GENESIS_BALANCES.get(addr, 0)
+    stake = GENESIS_STAKES.get(addr, 0)
+    locked = GENESIS_LOCKED.get(addr, 0)
+
+    assert stake <= bal
+    assert locked <= bal
+    assert (stake + locked) <= bal
+    assert available_balance(bal, stake, locked) >= 0
+
+# ============================================================
+# GENESIS METADATA
+# ============================================================
+
+GENESIS_METADATA = MappingProxyType({
+    "total_supply": TOTAL_SUPPLY,
+    "locked_supply": TOTAL_LOCKED,
+    "circulating": CIRCULATING_AT_GENESIS,
+    "validators": _N_VALIDATORS,
+})
+
+# ============================================================
+# STATE
+# ============================================================
+
+GENESIS_STATE = State(
+    balances=dict(GENESIS_BALANCES),
+    nonces=dict(GENESIS_NONCES),
+    stakes=dict(GENESIS_STAKES),
+    locked=dict(GENESIS_LOCKED),
+)
+
+# ============================================================
+# VALIDATOR ROOT
+# ============================================================
+
+_validator_bytes = b""
+
+for v in VALIDATORS:
+    addr = bytes.fromhex(v)
+    _validator_bytes += addr + _VALIDATOR_STAKE.to_bytes(8, "big")
+
+GENESIS_VALIDATOR_ROOT = hash_bytes(_validator_bytes)
+
+# ============================================================
+# STATE ROOT
+# ============================================================
+
+COMPUTED_STATE_ROOT = compute_state_root(GENESIS_STATE, GENESIS_VALIDATOR_ROOT)
+
+# ============================================================
+# BLOCK
+# ============================================================
+
+GENESIS_HEADER = BlockHeader(
+    version=PROTOCOL_VERSION,
+    chain_id=CHAIN_ID,
+    height=GENESIS_HEIGHT,
+    parent_hash=GENESIS_PARENT_HASH,
+    timestamp=GENESIS_TIMESTAMP,
+    tx_root=b"\x00" * 32,
+    state_root=COMPUTED_STATE_ROOT,
+    receipts_root=b"\x00" * 32,
+    proposer=GENESIS_PROPOSER,
+    validator_signature=GENESIS_VALIDATOR_SIGNATURE,
+)
+
+GENESIS_BLOCK = Block(
+    header=GENESIS_HEADER,
+    transactions=[],
+)
+
+# ============================================================
+# TREASURY CONTROL (FUTURE HOOK)
+# ============================================================
+
+def unlock_treasury(state, amount):
+    if state.locked[TREASURY_ADDR] < amount:
+        raise Exception("Not enough locked funds")
+    state.locked[TREASURY_ADDR] -= amount
+
+# ============================================================
+# QUERY HELPERS
+# ============================================================
+
+def get_available_balance(state, addr):
+    return available_balance(
+        state.balances.get(addr, 0),
+        state.stakes.get(addr, 0),
+        state.locked.get(addr, 0)
+    )
